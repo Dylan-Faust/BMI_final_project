@@ -1,122 +1,200 @@
-from xml.parsers.expat import model
+import warnings
+from dataclasses import dataclass, field
 
 import pandas as pd
 import numpy as np
 from statsmodels.tsa.statespace.sarimax import SARIMAX
-from xgboost import XGBRegressor
 
-def fit_sarimax_baseline(historical_capex, exog_data=None):# I was struggling on figuring out how to implement
-    """ 
-    Processes the time-series data pulled from the API to establish 
-    the target company's seasonal CapEx trends and baseline spending trajectory.
+from capex_data import get_quarterly_capex
+from data_manager import fetch_quarterly_macro
+
+MACRO_COLUMNS = ['SOFR_Rate', 'Material_PPI']
+
+
+@dataclass
+class CapexForecast:
     """
-    #the architecture of this code is mostly AI designed as this is my first time using Sarimax.
-    print("\n>> Fitting SARIMAX baseline model...")
+    SARIMAX CapEx forecast for one company, ready for downstream use
+    (Monte Carlo, dashboards, reports). All money values are positive dollars.
 
-    try:
-        #  Convert historical CapEx list into a Pandas Series (endogenous variable)
-        capex_series = pd.Series(historical_capex)
-        if exog_data is not None:
-            aligned_exog = exog_data.tail(len(capex_series)).reset_index(drop=True)
+    forecast / lower / upper are Series indexed by future quarter.
+    lower and upper are the 95% interval. Because the model is fit on log CapEx,
+    `forecast` is the median path, and the interval is not symmetric.
+    """
+    ticker: str
+    history: pd.Series
+    forecast: pd.Series
+    lower: pd.Series
+    upper: pd.Series
+    order: tuple
+    seasonal_order: tuple
+    aic: float
+    uses_macro: bool
+    future_macro: pd.DataFrame = None
+    results: object = field(default=None, repr=False)
+    exog_mean: pd.Series = field(default=None, repr=False)
+    exog_std: pd.Series = field(default=None, repr=False)
+
+    def forecast_under(self, future_macro):
+        """
+        Re-forecast CapEx under a different macro path, e.g. a Monte Carlo shock.
+        future_macro: DataFrame with columns SOFR_Rate and Material_PPI in raw
+        units (percent, index level), one row per forecast quarter.
+        Returns a Series of median CapEx in dollars per quarter.
+        """
+        steps = len(self.forecast)
+        if self.uses_macro:
+            exog = (pd.DataFrame(future_macro)[MACRO_COLUMNS].to_numpy()[:steps]
+                    - self.exog_mean.to_numpy()) / self.exog_std.to_numpy()
+            pred = self.results.get_forecast(steps=steps, exog=exog)
         else:
-            aligned_exog = None
-            
-        # order=(1,1,1) handles Autoregression, Differencing, and Moving Average
-        model = SARIMAX(endog=capex_series, 
-                        exog=aligned_exog, 
-                        order=(1, 1, 1), 
-                        enforce_stationarity=False, 
-                        enforce_invertibility=False)
-        
-        results = model.fit(disp=False)
-        
-        #  Forecast Future CapEx (Next 4 Periods)
-        # To forecast, the model needs future macro conditions. For this baseline, 
-        # we assume the most recent macro environment holds steady over the next 4 periods.
-        future_steps = 4
-        
-        if aligned_exog is not None:
-            last_macro = aligned_exog.iloc[-1:]
-            future_exog = pd.concat([last_macro] * future_steps, ignore_index=True)
-            baseline_forecast = results.forecast(steps=future_steps, exog=future_exog)
-        else:
-            baseline_forecast = results.forecast(steps=future_steps)
-            
-        print(">> Baseline CapEx spending trajectory established.")
-        print("\n--- CapEx Forecast (Next 4 Periods) ---")
-        for i, val in enumerate(baseline_forecast, 1):
-            print(f"  Period +{i}: ${val:,.2f}M")
-            
-        return baseline_forecast
-        
-    except Exception as e:
-        print(f">> Error fitting SARIMAX model: {e}")
+            pred = self.results.get_forecast(steps=steps)
+        return pd.Series(np.exp(np.asarray(pred.predicted_mean)) * 1e6,
+                         index=self.forecast.index, name=self.ticker)
+
+    def to_frame(self):
+        """One row per forecast quarter: ticker, quarter, capex, capex_low_95, capex_high_95."""
+        return pd.DataFrame({
+            'ticker': self.ticker,
+            'quarter': self.forecast.index.astype(str),
+            'capex': self.forecast.to_numpy(),
+            'capex_low_95': self.lower.to_numpy(),
+            'capex_high_95': self.upper.to_numpy(),
+        })
+
+
+def _candidate_specs(n_obs):
+    """Small set of SARIMAX orders to compare by AIC, limited by how much history we have."""
+    specs = [((0, 1, 1), (0, 0, 0, 0)),
+             ((1, 1, 0), (0, 0, 0, 0)),
+             ((1, 1, 1), (0, 0, 0, 0))]
+    if n_obs >= 16:  # 4+ years: allow quarterly seasonality
+        specs.append(((1, 1, 1), (1, 0, 0, 4)))
+    if n_obs >= 24:  # 6+ years: allow seasonal differencing
+        specs.append(((0, 1, 1), (0, 1, 1, 4)))
+    return specs
+
+
+def fit_sarimax_baseline(historical_capex, macro_quarterly=None, horizon=4, ticker=None):
+    """
+    Fit SARIMAX to one company's real quarterly CapEx, with quarterly macro data
+    (SOFR and construction-material PPI) as exogenous regressors.
+
+    historical_capex: positive-dollar Series indexed by quarter (PeriodIndex),
+        as returned by capex_data.get_quarterly_capex.
+    macro_quarterly: DataFrame from data_manager.fetch_quarterly_macro, or None.
+    horizon: number of future quarters to forecast.
+
+    The order is chosen by AIC from a few candidates. For forecast quarters, the
+    macro inputs use any FRED data already published for that quarter, then hold
+    the latest value flat (call CapexForecast.forecast_under to test other paths).
+    Returns a CapexForecast, or None if there is too little history.
+    """
+    name = ticker or getattr(historical_capex, 'name', None) or 'CapEx'
+    y = pd.Series(historical_capex, dtype=float).dropna()
+    y = y[y > 0]
+    if len(y) < 8:
+        print(f"  {name}: only {len(y)} quarters of CapEx; need at least 8 to fit SARIMAX.")
         return None
+    if not isinstance(y.index, pd.PeriodIndex):
+        y.index = pd.PeriodIndex(y.index, freq='Q')
 
-def predict_covenant_breach(portfolio_companies, macro_training_data):
-   """
-    Wraps the trained XGBoost regressor inside the Monte Carlo loop to simulate 
-    10,000 macroeconomic shock scenarios against the SARIMAX baseline, flagging 
-    any iterations that push financials below covenant limits.
+    future_index = pd.period_range(y.index[-1] + 1, periods=horizon, freq='Q')
+    exog = future_exog = future_macro = exog_mean = exog_std = None
+
+    if macro_quarterly is not None and not macro_quarterly.empty:
+        macro = macro_quarterly[MACRO_COLUMNS]
+        overlap = y.index.intersection(macro.index)
+        if len(overlap) >= 12:
+            y = y.loc[overlap]
+            exog_mean, exog_std = macro.loc[overlap].mean(), macro.loc[overlap].std()
+            exog = (macro.loc[overlap] - exog_mean) / exog_std
+            future_index = pd.period_range(y.index[-1] + 1, periods=horizon, freq='Q')
+            future_macro = macro.reindex(macro.index.union(future_index)).ffill().loc[future_index]
+            future_exog = (future_macro - exog_mean) / exog_std
+        else:
+            print(f"  {name}: only {len(overlap)} quarters overlap with macro data; fitting without macro.")
+
+    log_y = np.log(y / 1e6)  # log of $ millions keeps forecasts positive and the fit stable
+    best = None
+    for order, seasonal_order in _candidate_specs(len(log_y)):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                model = SARIMAX(log_y.to_numpy(),
+                                exog=None if exog is None else exog.to_numpy(),
+                                order=order, seasonal_order=seasonal_order)
+                res = model.fit(disp=False)
+        except Exception:
+            continue
+        if np.isfinite(res.aic) and (best is None or res.aic < best[0].aic):
+            best = (res, order, seasonal_order)
+
+    if best is None:
+        print(f"  {name}: SARIMAX failed to fit.")
+        return None
+    res, order, seasonal_order = best
+
+    pred = res.get_forecast(steps=horizon,
+                            exog=None if future_exog is None else future_exog.to_numpy())
+    mean = np.exp(np.asarray(pred.predicted_mean)) * 1e6
+    ci = np.exp(np.asarray(pred.conf_int(alpha=0.05))) * 1e6
+
+    return CapexForecast(
+        ticker=name,
+        history=y,
+        forecast=pd.Series(mean, index=future_index, name=name),
+        lower=pd.Series(ci[:, 0], index=future_index, name=name),
+        upper=pd.Series(ci[:, 1], index=future_index, name=name),
+        order=order,
+        seasonal_order=seasonal_order,
+        aic=float(res.aic),
+        uses_macro=exog is not None,
+        future_macro=future_macro,
+        results=res,
+        exog_mean=exog_mean,
+        exog_std=exog_std,
+    )
+
+
+def forecast_portfolio_capex(tickers, macro_quarterly=None, horizon=4):
     """
-   print("\n>> Initializing Monte Carlo Simulation (10,000 iterations)...")
-   print(">> Training XGBoost model on macroeconomic data...")
+    Pull real quarterly CapEx for each ticker and fit a SARIMAX forecast per company.
+    Returns {ticker: CapexForecast}; companies without enough data are left out.
+    """
+    print("\n>> Building SARIMAX CapEx baselines from real company data...")
+    if macro_quarterly is None:
+        macro_quarterly = fetch_quarterly_macro()
 
-    # 1. Setup Data for XGBoost
-    # We use the FRED data as our features (X)
-   X_train = macro_training_data[['SOFR_Rate', 'Material_PPI']]
-    
-    # MOCK TARGET: Creating a synthetic historical "Cash Drain" target (y).
-    # In production, this will be replaced by the company's actual historical CapEx deviations.
-   y_train = (X_train['SOFR_Rate'] * 50000000) + (X_train['Material_PPI'] * 10000000)
-    
-    # 2. Train the XGBoost Model
-   xgb_model = XGBRegressor(n_estimators=100, learning_rate=0.1, max_depth=3)
-   xgb_model.fit(X_train, y_train)
+    forecasts = {}
+    for ticker in tickers:
+        history = get_quarterly_capex(ticker)
+        fc = fit_sarimax_baseline(history, macro_quarterly, horizon=horizon, ticker=ticker)
+        if fc is not None:
+            forecasts[ticker] = fc
 
-    # Calculate historical market parameters for the Monte Carlo shocks
-   sofr_mean = X_train['SOFR_Rate'].mean()
-   sofr_std = X_train['SOFR_Rate'].std()
-   ppi_mean = X_train['Material_PPI'].mean()
-   ppi_std = X_train['Material_PPI'].std()
+    print_capex_forecasts(forecasts)
+    return forecasts
 
-   for ticker, details in portfolio_companies.items():
-        print(f"\n--- Simulating Scenarios for {ticker} ---")
-        breach_count = 0
-        ebitda = details['ttm_ebitda']
-        funded_debt = details['funded_debt']
-        total_cash = details['total_cash']
-        max_leverage = details['max_leverage']
-       
-        for i in range(10000):
-            # 3. Generate a dynamic macro environment
-            # We randomly shock interest rates and inflation based on their real historical volatility
-            simulated_sofr = np.random.normal(sofr_mean, sofr_std * 1.5) # 1.5x stress factor
-            simulated_ppi = np.random.normal(ppi_mean, ppi_std * 1.5)
 
-            # Format as DataFrame for XGBoost prediction
-            shocked_macro_df = pd.DataFrame({
-                'SOFR_Rate': [simulated_sofr],
-                'Material_PPI': [simulated_ppi]
-            })
+def capex_forecasts_to_frame(forecasts):
+    """Stack every company's forecast into one long DataFrame."""
+    if not forecasts:
+        return pd.DataFrame(columns=['ticker', 'quarter', 'capex', 'capex_low_95', 'capex_high_95'])
+    return pd.concat([fc.to_frame() for fc in forecasts.values()], ignore_index=True)
 
-            # 4. XGBoost predicts the resulting cash drain from this specific macro environment
-            predicted_cash_drain = xgb_model.predict(shocked_macro_df)[0]
-            
-            # Ensure drain isn't negative (macro shocks shouldn't magically generate cash)
-            actual_drain = max(0, predicted_cash_drain)
 
-            # Apply the data-driven shock to the company's financials
-            shocked_cash = total_cash - actual_drain
-            net_debt = max(0, funded_debt - shocked_cash)
-            
-            # Flag if the new net debt breaches the EBITDA max leverage covenant
-            if net_debt > (ebitda * max_leverage):
-                breach_count += 1
-    
-        # Calculate probability
-        breach_probability = (breach_count / 10000) * 100
-        print(f"  Probability of Covenant Breach: {breach_probability:.2f}%")
-
-   print("\n>> Simulation complete.")
-   return None
+def print_capex_forecasts(forecasts):
+    for ticker, fc in forecasts.items():
+        last_year = fc.history.iloc[-4:].sum()
+        next_year = fc.forecast.iloc[:4].sum()
+        seasonal = f" x {fc.seasonal_order}" if fc.seasonal_order[3] else ""
+        print(f"\n--- {ticker} CapEx Forecast: SARIMAX{fc.order}{seasonal}"
+              f"{' + macro' if fc.uses_macro else ''}, {len(fc.history)} quarters of history ---")
+        for q in fc.forecast.index:
+            print(f"  {q}: ${fc.forecast[q] / 1e6:,.0f}M  "
+                  f"(95% range ${fc.lower[q] / 1e6:,.0f}M to ${fc.upper[q] / 1e6:,.0f}M)")
+        if len(fc.forecast) >= 4:
+            change = (next_year / last_year - 1) * 100
+            print(f"  Next 4 quarters: ${next_year / 1e6:,.0f}M vs ${last_year / 1e6:,.0f}M "
+                  f"in the last 4 ({change:+.1f}%)")

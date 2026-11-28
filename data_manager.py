@@ -64,3 +64,34 @@ def fetch_macro_data(start_date='1990-01-01'):
     except Exception as e:
         print(f">> Error fetching FRED data. Error: {e}")
         return None
+
+def fetch_quarterly_macro(start_date='2005-01-01'):
+    """
+    Quarterly macro regressors for the SARIMAX CapEx model, from FRED.
+
+    SOFR only exists from April 2018, so earlier quarters use the Effective
+    Federal Funds Rate (FEDFUNDS), which tracks SOFR closely. Material_PPI is
+    the Producer Price Index for construction materials. Each series is the
+    average over the calendar quarter; the current, unfinished quarter is the
+    average so far.
+    Returns a DataFrame indexed by quarter (PeriodIndex) with columns
+    ['SOFR_Rate', 'Material_PPI'], or None if FRED cannot be reached.
+    """
+    print("\n>> Fetching quarterly macroeconomic data from FRED...")
+    try:
+        end_date = datetime.today().strftime('%Y-%m-%d')
+        raw = web.DataReader(['SOFR', 'FEDFUNDS', 'WPUSI012011'], 'fred', start_date, end_date)
+        quarterly = raw.resample('QE').mean()
+        quarterly.index = quarterly.index.to_period('Q')
+
+        macro_q = pd.DataFrame({
+            'SOFR_Rate': quarterly['SOFR'].combine_first(quarterly['FEDFUNDS']),
+            'Material_PPI': quarterly['WPUSI012011'],
+        }).ffill().dropna()
+
+        print(f">> Success! Retrieved {len(macro_q)} quarters of macro data "
+              f"({macro_q.index.min()} to {macro_q.index.max()}).")
+        return macro_q
+    except Exception as e:
+        print(f">> Error fetching quarterly FRED data. Error: {e}")
+        return None

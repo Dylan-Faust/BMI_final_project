@@ -62,3 +62,48 @@ Liquidity & Covenant Stress Test to run end-to-end using the portfolio_companies
 Dynamic Modeling: Implemented a SARIMAX model to establish baseline CapEx spending trajectories.
 Replaced the hardcoded Monte Carlo shock with an XGBRegressor that calculates dynamic cash drains
 based on historical FRED macroeconomic volatility (Material PPI and SOFR).
+-------------------------------------------------------------------------------------------------
+11/16/2026
+Built menu option 3, the Risk Assessment & Headroom Dashboard (dashboard.py).
+
+For each company it calculates the covenant debt limit (max leverage x TTM EBITDA), current net
+debt, and the headroom left, then gives a status: LOW, MODERATE, HIGH, or CRITICAL if the company
+is already over its limit. It also draws a matplotlib bar chart of net debt against each
+company's covenant limit, colored by risk level.
+-------------------------------------------------------------------------------------------------
+11/28/2026
+Big day. I rebuilt the forecasting and simulation on real data and finished option 4. I used
+reference material from claude and for much of this work.
+
+Real CapEx data: Option 2 no longer uses mock CapEx numbers. capex_data.py pulls each company's
+real quarterly CapEx: the latest ~5 quarters from Yahoo Finance and older quarters back to about
+2008 from the company's SEC 10-Q/10-K filings. Cash flow statements in 10-Qs are year-to-date,
+so each quarter is worked out as this quarter's YTD minus last quarter's YTD.
+
+SARIMAX: Fit per company on log quarterly CapEx, with quarterly FRED data (SOFR, spliced with
+the Fed Funds rate before 2018, and the construction materials PPI) as regressors. The model
+order is picked by AIC and it forecasts 8 quarters ahead with a 95% range.
+
+Monte Carlo: monte_carlo.py runs 10,000 paths per company over those 8 quarters. XGBoost is now
+trained on the companies' real CapEx history (how far CapEx growth moved from its normal trend
+under different rate and material-price conditions) instead of made-up training data. Each
+quarter cash rolls forward as 70% of EBITDA minus CapEx and interest at SOFR + 2%, and the
+leverage covenant is checked. It returns the breach probability, when breaches happen, headroom
+percentiles, and the 95th percentile CapEx burn over the whole horizon.
+
+Option 4, Underwriting Risk Report: Exports a PDF (report.py, kept under 150 lines). Page 1 is a
+portfolio summary table with each company's leverage, probability of default, peak breach
+quarter, P95 CapEx burn and risk rating, plus a short note on the method. Then each company gets
+a page with a written default risk profile (current position, stress test outlook, CapEx vs.
+cash flow, and an underwriting view based on its rating) and a fan chart of covenant headroom
+by quarter. The menu now keeps the last stress test so option 4 can export it.
+
+Setup and fixes:
+- Set up virtual environments for Python 3.12 and 3.15. Everything installs and runs on 3.15.
+- Fixed a crash in the dashboard: the emoji status lights couldn't print in the Windows
+  console's default encoding, so the menu now switches output to UTF-8.
+- Fixed a pandas warning in capex_data.py that would have broken quarter dates in pandas 4.
+- Added offline tests (tests/ folder, 17 tests), run with: python -m pytest tests
+
+Next: option 5 (save the session and the last stress test results), and clean up a stray
+ticker "1" that got added to portfolio_companies.csv.
