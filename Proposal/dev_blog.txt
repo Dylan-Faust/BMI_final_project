@@ -105,5 +105,19 @@ Setup and fixes:
 - Fixed a pandas warning in capex_data.py that would have broken quarter dates in pandas 4.
 - Added offline tests (tests/ folder, 17 tests), run with: python -m pytest tests
 
-Next: option 5 (save the session and the last stress test results), and clean up a stray
-ticker "1" that got added to portfolio_companies.csv.
+Next: option 5 (save the session and the last stress test results)
+--------------------------------------------------------------------------------------------------
+11/28/2026
+Further notes pertinent to class submission:
+
+i couldn't quite figure out where i would want to add a short term simulation to this tool, that 
+would be outside the scope of of what I'm hoping to accomplish, instead i focused heavily on 
+presenting what the results of these statistics would look like, designing (with the help of claude)
+a PDF tear-sheet giving a detailed summary of the credit risk each investment presents. 
+
+realistically, if i continue updating this app, it will be used as a real time risk calculator 
+that is integrated with an automated portfolio manager to provide context for the portfolio manager
+to execute trades and investments on the user's behalf. Considering accessing individual firms' 
+by laws that dictate covenant limits and debt limits for their investments is impossible for an
+outsider, I did the best i could to present this project within what i would expect to see for an 
+institutional investor.
