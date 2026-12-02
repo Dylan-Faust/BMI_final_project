@@ -3,3 +3,14 @@ __pycache__/
 .pytest_cache/
 .venv/
 reports/
+
+# Images
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.svg
+*.webp
+*.bmp
+*.tiff
+*.heic
