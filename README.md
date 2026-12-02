@@ -171,14 +171,15 @@ covenant limit (red line) between 2027Q1 and 2027Q2, most breaching paths first 
 | AAPL | 0.0% | LOW |
 | NVDA | 0.0% | LOW |
 | DAL | 0.0% | LOW |
-| AMD | 0.4% | LOW |
-| AAL | 4.3% | LOW |
+| AMD | 0.5% | LOW |
+| AAL | 37.8% | HIGH |
 | ORCL | 99.9% | CRITICAL |
 | F | 100.0% | CRITICAL |
 
 *Recommendation:* AAPL, NVDA, DAL and AMD can support their CapEx plans within their covenants and need
-only standard monitoring. AAL is still rated low but is the closest of these to the 5% line, so its
-covenant should be watched. Ford is already over its leverage limit today, so no new capital should be
+only standard monitoring. American Airlines (AAL) has no net debt today, but its CapEx burns through its
+cash cushion and 37.8% of paths breach its 2.8x covenant by 2028, so a lender should require a covenant
+reset, equity cure rights, or a smaller CapEx plan first. Ford is already over its leverage limit today, so no new capital should be
 committed without a covenant waiver or amendment and a plan to reduce leverage. Oracle is not in breach
 today, but its forecast CapEx is about four times its operating cash flow, so a breach is nearly certain
 within about a year unless the lender requires a CapEx limit, a covenant reset, or new equity before
